@@ -1,0 +1,564 @@
+
+import yfinance as yf
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import random
+import math
+
+# ==========================================
+# 1. STOCK DATA COLLECTION
+# ==========================================
+
+TICKER = "AAPL"       # Change stock symbol
+START_DATE = "2019-01-01"
+END_DATE = "2026-01-01"
+
+data = yf.download(
+    TICKER,
+    start=START_DATE,
+    end=END_DATE,
+    auto_adjust=True,
+    progress=False
+)
+
+if data.empty:
+    raise ValueError("Unable to download stock data.")
+
+if isinstance(data.columns, pd.MultiIndex):
+    data.columns = data.columns.get_level_values(0)
+
+# ==========================================
+# 2. TECHNICAL INDICATORS
+# ==========================================
+
+data["Return"] = data["Close"].pct_change()
+
+data["SMA"] = data["Close"].rolling(10).mean()
+data["EMA"] = data["Close"].ewm(span=10).mean()
+
+delta = data["Close"].diff()
+
+gain = delta.clip(lower=0).rolling(14).mean()
+loss = (-delta.clip(upper=0)).rolling(14).mean()
+
+rs = gain / loss.replace(0, np.nan)
+
+data["RSI"] = 100 - (100 / (1 + rs))
+
+data["Momentum"] = data["Close"].pct_change(5)
+data["Volatility"] = data["Return"].rolling(10).std()
+
+data["SMA_Distance"] = (
+    data["Close"] / data["SMA"] - 1
+)
+
+data["EMA_Distance"] = (
+    data["Close"] / data["EMA"] - 1
+)
+
+features = [
+    "Return",
+    "RSI",
+    "Momentum",
+    "Volatility",
+    "SMA_Distance",
+    "EMA_Distance"
+]
+
+# Predict next trading day's return
+data["Target"] = data["Return"].shift(-1)
+
+data = data.replace([np.inf, -np.inf], np.nan)
+data = data.dropna()
+
+X = data[features].values
+y = data["Target"].values
+
+# ==========================================
+# 3. TRAINING AND TESTING DATA
+# ==========================================
+
+split = int(len(X) * 0.75)
+
+X_train = X[:split]
+X_test = X[split:]
+
+y_train = y[:split]
+y_test = y[split:]
+
+# Normalize using training data only
+mean = X_train.mean(axis=0)
+std = X_train.std(axis=0)
+std[std == 0] = 1
+
+X_train = np.clip((X_train - mean) / std, -5, 5)
+X_test = np.clip((X_test - mean) / std, -5, 5)
+
+# ==========================================
+# 4. GENE EXPRESSION PROGRAMMING
+# ==========================================
+
+FUNCTIONS = ["+", "-", "*", "/", "MAX", "MIN"]
+
+TERMINALS = [
+    "F0", "F1", "F2",
+    "F3", "F4", "F5",
+    "C0", "C1", "C2"
+]
+
+HEAD_LENGTH = 8
+TAIL_LENGTH = HEAD_LENGTH + 1
+GENE_LENGTH = HEAD_LENGTH + TAIL_LENGTH
+
+POPULATION_SIZE = 60
+GENERATIONS = 30
+MUTATION_RATE = 0.08
+CROSSOVER_RATE = 0.8
+
+# Generate random chromosome
+def create_chromosome():
+
+    head = [
+        random.choice(FUNCTIONS + TERMINALS)
+        for _ in range(HEAD_LENGTH)
+    ]
+
+    tail = [
+        random.choice(TERMINALS)
+        for _ in range(TAIL_LENGTH)
+    ]
+
+    return head + tail
+
+
+# Decode GEP chromosome into expression tree
+def decode(chromosome):
+
+    def node(symbol):
+        return [symbol, []]
+
+    root = node(chromosome[0])
+
+    queue = [root]
+    index = 1
+
+    while queue and index < len(chromosome):
+
+        parent = queue.pop(0)
+        symbol = parent[0]
+
+        if symbol in FUNCTIONS:
+
+            for _ in range(2):
+
+                if index >= len(chromosome):
+                    break
+
+                child = node(chromosome[index])
+                index += 1
+
+                parent[1].append(child)
+                queue.append(child)
+
+    return root
+
+
+# ==========================================
+# 5. EXPRESSION EVALUATION
+# ==========================================
+
+def evaluate(tree, X):
+
+    symbol, children = tree
+
+    if symbol.startswith("F"):
+        return X[:, int(symbol[1:])]
+
+    if symbol.startswith("C"):
+        constants = {
+            "C0": 0.0,
+            "C1": 1.0,
+            "C2": -1.0
+        }
+
+        return np.full(len(X), constants[symbol])
+
+    a = evaluate(children[0], X)
+    b = evaluate(children[1], X)
+
+    with np.errstate(over="ignore", invalid="ignore",
+                     divide="ignore"):
+
+        if symbol == "+":
+            result = a + b
+
+        elif symbol == "-":
+            result = a - b
+
+        elif symbol == "*":
+            result = a * b
+
+        elif symbol == "/":
+            result = np.where(
+                np.abs(b) > 0.001,
+                a / np.where(np.abs(b) > 0.001, b, 1),
+                0
+            )
+
+        elif symbol == "MAX":
+            result = np.maximum(a, b)
+
+        elif symbol == "MIN":
+            result = np.minimum(a, b)
+
+    return np.clip(
+        np.nan_to_num(result, nan=0, posinf=10, neginf=-10),
+        -10, 10
+    )
+
+
+# ==========================================
+# 6. FITNESS FUNCTION
+# ==========================================
+
+TRANSACTION_COST = 0.001
+
+def fitness(chromosome):
+
+    try:
+
+        tree = decode(chromosome)
+
+        prediction = evaluate(tree, X_train)
+
+        # Long/short trading signals
+        position = np.where(
+            prediction > 0, 1, -1
+        )
+
+        # Trading costs
+        turnover = np.abs(
+            np.diff(position, prepend=0)
+        )
+
+        strategy_returns = (
+            position * y_train
+            - TRANSACTION_COST * turnover
+        )
+
+        volatility = np.std(strategy_returns)
+
+        if volatility < 1e-8:
+            return -100
+
+        sharpe = (
+            np.mean(strategy_returns) /
+            volatility
+        ) * np.sqrt(252)
+
+        if not np.isfinite(sharpe):
+            return -100
+
+        return float(sharpe)
+
+    except Exception:
+        return -100
+
+
+# ==========================================
+# 7. SELECTION
+# ==========================================
+
+def selection(population, scores):
+
+    candidates = random.sample(
+        range(len(population)), 3
+    )
+
+    winner = max(
+        candidates,
+        key=lambda i: scores[i]
+    )
+
+    return population[winner][:]
+
+
+# ==========================================
+# 8. CROSSOVER
+# ==========================================
+
+def crossover(parent1, parent2):
+
+    if random.random() < CROSSOVER_RATE:
+
+        point = random.randint(
+            1, GENE_LENGTH - 1
+        )
+
+        child1 = (
+            parent1[:point] +
+            parent2[point:]
+        )
+
+        child2 = (
+            parent2[:point] +
+            parent1[point:]
+        )
+
+        return child1, child2
+
+    return parent1[:], parent2[:]
+
+
+# ==========================================
+# 9. MUTATION
+# ==========================================
+
+def mutation(chromosome):
+
+    chromosome = chromosome[:]
+
+    for i in range(GENE_LENGTH):
+
+        if random.random() < MUTATION_RATE:
+
+            if i < HEAD_LENGTH:
+
+                chromosome[i] = random.choice(
+                    FUNCTIONS + TERMINALS
+                )
+
+            else:
+
+                chromosome[i] = random.choice(
+                    TERMINALS
+                )
+
+    return chromosome
+
+
+# ==========================================
+# 10. GEP OPTIMIZATION
+# ==========================================
+
+population = [
+    create_chromosome()
+    for _ in range(POPULATION_SIZE)
+]
+
+best_chromosome = None
+best_fitness = -float("inf")
+
+fitness_history = []
+
+print("\nStarting Gene Expression Programming...")
+print("----------------------------------------")
+
+for generation in range(GENERATIONS):
+
+    scores = [
+        fitness(chromosome)
+        for chromosome in population
+    ]
+
+    best_index = np.argmax(scores)
+    generation_best = scores[best_index]
+
+    if generation_best > best_fitness:
+
+        best_fitness = generation_best
+
+        best_chromosome = population[
+            best_index
+        ][:]
+
+    fitness_history.append(best_fitness)
+
+    print(
+        f"Generation {generation + 1}: "
+        f"Best Fitness = {best_fitness:.4f}"
+    )
+
+    # Elitism
+    new_population = [
+        best_chromosome[:]
+    ]
+
+    while len(new_population) < POPULATION_SIZE:
+
+        parent1 = selection(population, scores)
+        parent2 = selection(population, scores)
+
+        child1, child2 = crossover(
+            parent1, parent2
+        )
+
+        child1 = mutation(child1)
+        child2 = mutation(child2)
+
+        new_population.append(child1)
+
+        if len(new_population) < POPULATION_SIZE:
+            new_population.append(child2)
+
+    population = new_population
+
+print("----------------------------------------")
+print("GEP Optimization Completed")
+
+# ==========================================
+# 11. TEST OPTIMIZED MODEL
+# ==========================================
+
+best_tree = decode(best_chromosome)
+
+predictions = evaluate(
+    best_tree,
+    X_test
+)
+
+positions = np.where(
+    predictions > 0, 1, -1
+)
+
+strategy_returns = (
+    positions * y_test
+    - TRANSACTION_COST *
+    np.abs(np.diff(positions, prepend=0))
+)
+
+buy_hold_returns = y_test
+
+# ==========================================
+# 12. PERFORMANCE ANALYSIS
+# ==========================================
+
+def calculate_metrics(returns):
+
+    equity = np.cumprod(1 + returns)
+
+    total_return = equity[-1] - 1
+
+    annual_return = (
+        equity[-1] ** (252 / len(returns)) - 1
+    )
+
+    volatility = (
+        np.std(returns) * np.sqrt(252)
+    )
+
+    sharpe = (
+        np.mean(returns) /
+        (np.std(returns) + 1e-10)
+    ) * np.sqrt(252)
+
+    drawdown = (
+        equity / np.maximum.accumulate(equity) - 1
+    )
+
+    max_drawdown = np.min(drawdown)
+
+    return (
+        equity,
+        total_return,
+        annual_return,
+        volatility,
+        sharpe,
+        max_drawdown
+    )
+
+
+results = calculate_metrics(strategy_returns)
+
+buy_results = calculate_metrics(buy_hold_returns)
+
+print("\n========== STOCK ANALYSIS ==========")
+
+print("Stock:", TICKER)
+
+print("\nGEP Optimized Strategy")
+print("Total Return:", round(results[1] * 100, 2), "%")
+print("Annual Return:", round(results[2] * 100, 2), "%")
+print("Volatility:", round(results[3] * 100, 2), "%")
+print("Sharpe Ratio:", round(results[4], 3))
+print("Maximum Drawdown:", round(results[5] * 100, 2), "%")
+
+print("\nBuy and Hold Strategy")
+print("Total Return:", round(buy_results[1] * 100, 2), "%")
+print("Sharpe Ratio:", round(buy_results[4], 3))
+
+# ==========================================
+# 13. VISUALIZATION
+# ==========================================
+
+plt.figure(figsize=(14, 10))
+
+# Stock price
+plt.subplot(3, 1, 1)
+
+plt.plot(
+    data.index[split:],
+    data["Close"].iloc[split:],
+    color="blue",
+    label="Stock Price"
+)
+
+plt.title(TICKER + " Stock Price")
+plt.legend()
+plt.grid()
+
+# Fitness convergence
+plt.subplot(3, 1, 2)
+
+plt.plot(
+    range(1, GENERATIONS + 1),
+    fitness_history,
+    color="green"
+)
+
+plt.title("GEP Optimization Fitness")
+plt.xlabel("Generation")
+plt.ylabel("Best Sharpe Ratio")
+plt.grid()
+
+# Portfolio performance
+plt.subplot(3, 1, 3)
+
+plt.plot(
+    data.index[split:],
+    results[0],
+    label="GEP Optimized Strategy",
+    color="green"
+)
+
+plt.plot(
+    data.index[split:],
+    buy_results[0],
+    label="Buy and Hold",
+    color="red"
+)
+
+plt.title("Portfolio Performance Comparison")
+plt.xlabel("Date")
+plt.ylabel("Growth of $1")
+plt.legend()
+plt.grid()
+
+plt.tight_layout()
+plt.show()
+
+# ==========================================
+# 14. FINAL TRADING SIGNAL
+# ==========================================
+
+print("\n========== LATEST SIGNAL ==========")
+
+if predictions[-1] > 0:
+    print("GEP Signal: BUY")
+else:
+    print("GEP Signal: SELL")
+
+print("Predicted Return:", predictions[-1])
+
+print("\nAnalysis Completed")
